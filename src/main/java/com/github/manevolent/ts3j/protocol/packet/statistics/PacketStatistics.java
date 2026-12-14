@@ -1,168 +1,132 @@
-
 package com.github.manevolent.ts3j.protocol.packet.statistics;
 
 import com.github.manevolent.ts3j.protocol.Packet;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.LinkedList;
-import java.util.List;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 public class PacketStatistics {
-    private final List<DataPoint> sentPacketList = Collections.synchronizedList(new ArrayList<>());
-    private final List<DataPoint> receivedPacketList = Collections.synchronizedList(new ArrayList<>());
+    private static final long SECOND = TimeUnit.SECONDS.toNanos(1);
+    private static final long MINUTE = TimeUnit.MINUTES.toNanos(1);
 
-    private int sentBytes;
-    private int sentPackets;
-    private int receivedBytes;
-    private int receivedPackets;
+    private final LongSupplier clock;
+    private final Direction sent = new Direction();
+    private final Direction received = new Direction();
+
+    public PacketStatistics() {
+        this(System::nanoTime);
+    }
+
+    PacketStatistics(LongSupplier clock) {
+        this.clock = clock;
+    }
 
     public void processIncoming(Packet packet) {
-        int size = packet.getSize();
-
-        receivedBytes += size;
-        receivedPackets ++;
-
-        receivedPacketList.add(new DataPoint(packet.getCreatedNanotime(), packet.getSize()));
-
-        long t = System.nanoTime() - 60_000_000_000L;
-        receivedPacketList.removeIf(x -> x.getTime() < t);
+        received.record(packet);
     }
 
     public void processOutgoing(Packet packet) {
-        int size = packet.getSize();
-
-        sentBytes += size;
-        sentPackets ++;
-
-        sentPacketList.add(new DataPoint(packet.getCreatedNanotime(), packet.getSize()));
-
-        // Remove oldest
-        long t = System.nanoTime() - 60_000_000_000L;
-        sentPacketList.removeIf(x -> x.getTime() < t);
+        sent.record(packet);
     }
 
     public int getSentPackets() {
-        return sentPackets;
+        return sent.total(false);
     }
 
     public int getSentBytes() {
-        return sentBytes;
+        return sent.total(true);
     }
 
     public int getSentPacketsLastSecond() {
-        long now = System.nanoTime() - 1_000_000_000L;
-
-        synchronized (sentPacketList) {
-            return (int) sentPacketList.stream()
-                    .filter(x -> x.getTime() >= now)
-                    .count();
-        }
+        return sent.within(SECOND, false);
     }
 
     public int getSentPacketsLastMinute() {
-        long now = System.nanoTime() - 1_000_000_000L;
-
-        synchronized (sentPacketList) {
-            return (int) sentPacketList.stream()
-                    .filter(x -> x.getTime() >= now)
-                    .count();
-        }
+        return sent.within(MINUTE, false);
     }
 
     public int getReceivedPackets() {
-        return receivedPackets;
+        return received.total(false);
     }
 
     public int getReceivedPacketsLastSecond() {
-        long now = System.nanoTime() - 1_000_000_000L;
-
-        synchronized (receivedPacketList) {
-            return (int) receivedPacketList.stream()
-                    .filter(x -> x.getTime() >= now)
-                    .count();
-        }
+        return received.within(SECOND, false);
     }
 
     public int getReceivedPacketsLastMinute() {
-        long now = System.nanoTime() - 60_000_000_000L;
-
-        synchronized (receivedPacketList) {
-            return (int) receivedPacketList.stream()
-                    .filter(x -> x.getTime() >= now)
-                    .count();
-        }
+        return received.within(MINUTE, false);
     }
 
-
     public int getReceivedBytes() {
-        return receivedBytes;
+        return received.total(true);
     }
 
     public int getSentBytesLastMinute() {
-        long now = System.nanoTime() - 60_000_000_000L;
-
-
-        synchronized (sentPacketList) {
-            return sentPacketList.stream()
-                    .filter(x -> x.getTime() >= now)
-                    .map(DataPoint::getSize)
-                    .reduce((a, b) -> a + b)
-                    .orElse(0);
-        }
+        return sent.within(MINUTE, true);
     }
 
     public int getSentBytesLastSecond() {
-        long now = System.nanoTime() - 1_000_000_000L;
-
-        synchronized (sentPacketList) {
-            return sentPacketList.stream()
-                    .filter(x -> x.getTime() >= now)
-                    .map(DataPoint::getSize)
-                    .reduce((a, b) -> a + b)
-                    .orElse(0);
-        }
+        return sent.within(SECOND, true);
     }
 
     public int getReceivedBytesLastMinute() {
-        long now = System.nanoTime() - 60_000_000_000L;
-
-        synchronized (receivedPacketList) {
-            return receivedPacketList.stream()
-                    .filter(x -> x.getTime() >= now)
-                    .map(DataPoint::getSize)
-                    .reduce((a, b) -> a + b)
-                    .orElse(0);
-        }
+        return received.within(MINUTE, true);
     }
 
     public int getReceivedBytesLastSecond() {
-        long now = System.nanoTime() - 1_000_000_000L;
+        return received.within(SECOND, true);
+    }
 
-        synchronized (receivedPacketList) {
-            return receivedPacketList.stream()
-                    .filter(x -> x.getTime() >= now)
-                    .map(DataPoint::getSize)
-                    .reduce((a, b) -> a + b)
-                    .orElse(0);
+    private final class Direction {
+        private final Deque<DataPoint> history = new ArrayDeque<>();
+        private int bytes;
+        private int packets;
+
+        synchronized void record(Packet packet) {
+            long now = clock.getAsLong();
+            int size = packet.getSize();
+            bytes += size;
+            packets++;
+            prune(now);
+            long created = packet.getCreatedNanotime();
+            if (now - created <= MINUTE) {
+                history.addLast(new DataPoint(created, size));
+            }
+        }
+
+        synchronized int total(boolean includeBytes) {
+            return includeBytes ? bytes : packets;
+        }
+
+        synchronized int within(long window, boolean includeBytes) {
+            long now = clock.getAsLong();
+            prune(now);
+            int result = 0;
+            for (DataPoint sample : history) {
+                // Producers may finish out of creation order. Recheck age at read time.
+                if (now - sample.created <= window) {
+                    result += includeBytes ? sample.size : 1;
+                }
+            }
+            return result;
+        }
+
+        private void prune(long now) {
+            while (!history.isEmpty() && now - history.peekFirst().created > MINUTE) {
+                history.removeFirst();
+            }
         }
     }
 
-    private final class DataPoint {
-        private final long time;
-        private final int size;
+    private static final class DataPoint {
+        final long created;
+        final int size;
 
-        private DataPoint(long time, int size) {
-            this.time = time;
+        DataPoint(long created, int size) {
+            this.created = created;
             this.size = size;
-        }
-
-        public long getTime() {
-            return time;
-        }
-
-        public int getSize() {
-            return size;
         }
     }
 }
