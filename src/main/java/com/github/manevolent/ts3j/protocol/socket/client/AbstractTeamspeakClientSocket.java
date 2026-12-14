@@ -81,8 +81,9 @@ public abstract class AbstractTeamspeakClientSocket
 
     private int clientId = 0;
 
-    private long lastResponse;
-    private long lastPing;
+    private static final long PING_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(1);
+    private volatile long lastResponseNanos;
+    private volatile long lastPingNanos;
 
     // RTT
     private static final double alphaSmooth = 0.125D;
@@ -181,6 +182,10 @@ public abstract class AbstractTeamspeakClientSocket
                 if (state == ClientConnectionState.CONNECTING)
                     setReading(true);
 
+                if (state == ClientConnectionState.CONNECTED) {
+                    lastResponseNanos = monotonicNanos();
+                    lastPingNanos = lastResponseNanos - PING_INTERVAL_NANOS;
+                }
                 this.connectionState = state;
 
                 if (state == ClientConnectionState.DISCONNECTED)
@@ -254,15 +259,19 @@ public abstract class AbstractTeamspeakClientSocket
     public void waitForState(ClientConnectionState state, long wait)
             throws InterruptedException, TimeoutException {
         synchronized (connectionStateLock) {
-            long start = System.currentTimeMillis();
-
-            while (connectionState != state && System.currentTimeMillis() - start < wait) {
-                connectionStateLock.wait(Math.max(0L, wait - (System.currentTimeMillis() - start)));
+            long start = monotonicNanos();
+            long budget = TimeUnit.MILLISECONDS.toNanos(wait);
+            while (connectionState != state) {
+                long remaining = budget - (monotonicNanos() - start);
+                if (remaining <= 0)
+                    throw new TimeoutException("timeout waiting for " + state.name() + " state");
+                TimeUnit.NANOSECONDS.timedWait(connectionStateLock, remaining);
             }
-
-            if (connectionState != state)
-                throw new TimeoutException("timeout waiting for " + state.name() + " state");
         }
+    }
+
+    protected long monotonicNanos() {
+        return System.nanoTime();
     }
 
     public boolean isConnected() {
@@ -619,21 +628,23 @@ public abstract class AbstractTeamspeakClientSocket
             }
 
             try {
-                timeout = getState() == ClientConnectionState.CONNECTED ?
-                        Math.min(1000L, 1000L - (System.currentTimeMillis() - lastPing)) :
-                        Integer.MAX_VALUE;
-
-                if (timeout <= 0) throw new SocketTimeoutException();
+                if (getState() == ClientConnectionState.CONNECTED) {
+                    long remaining = PING_INTERVAL_NANOS - (monotonicNanos() - lastPingNanos);
+                    if (remaining <= 0) throw new SocketTimeoutException();
+                    timeout = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remaining));
+                } else {
+                    timeout = Integer.MAX_VALUE;
+                }
 
                 networkPacket = readNetworkPacket((int) timeout);
             } catch (SocketTimeoutException e) {
                 if (getState() == ClientConnectionState.CONNECTED) {
-                    if (System.currentTimeMillis() - lastResponse >= TIMEOUT) {
+                    if (monotonicNanos() - lastResponseNanos >= TimeUnit.MILLISECONDS.toNanos(TIMEOUT)) {
                         Ts3Debugging.debug("Connection timed out.");
                         setState(ClientConnectionState.DISCONNECTED); // Timeout
                     } else {
                         writePacket(new PacketBody4Ping(getRole().getOut()));
-                        lastPing = System.currentTimeMillis();
+                        lastPingNanos = monotonicNanos();
                     }
                 }
 
@@ -704,7 +715,7 @@ public abstract class AbstractTeamspeakClientSocket
                     if (response == null) {
                         Ts3Debugging.debug("Unrecognized ACK: " + ((PacketBody6Ack) packet.getBody()).getPacketId());
                     } else {
-                        lastResponse = System.currentTimeMillis();
+                        lastResponseNanos = monotonicNanos();
                     }
 
                     handle = false;
@@ -714,7 +725,7 @@ public abstract class AbstractTeamspeakClientSocket
                     if (response == null) {
                         Ts3Debugging.debug("Unrecognized ACK_LOW: " + ((PacketBody6Ack) packet.getBody()).getPacketId());
                     } else {
-                        lastResponse = System.currentTimeMillis();
+                        lastResponseNanos = monotonicNanos();
                     }
 
                     handle = false;
@@ -724,7 +735,7 @@ public abstract class AbstractTeamspeakClientSocket
                     if (response == null) {
                         Ts3Debugging.debug("Unrecognized PONG: " + ((PacketBody5Pong) packet.getBody()).getPacketId());
                     } else {
-                        lastResponse = System.currentTimeMillis();
+                        lastResponseNanos = monotonicNanos();
                     }
                     handle = false;
                     break;
